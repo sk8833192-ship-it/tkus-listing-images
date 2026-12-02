@@ -5,6 +5,7 @@ import gc
 import inspect
 import json
 import os
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import shutil
 import subprocess
 import time
@@ -71,9 +72,18 @@ def load_pipelines():
         pipe_up.to("cuda")
         mode = f"A100-resident ({vram_gb:.0f}GB)"
     else:
-        pipe.enable_model_cpu_offload()
-        pipe_up.enable_model_cpu_offload()
-        mode = f"L4-cpu-offload ({vram_gb:.0f}GB)"
+        pipe.vae.to("cuda")
+        pipe_up.to("cuda")
+        pipe.enable_group_offload(
+            onload_device=torch.device("cuda"),
+            offload_device=torch.device("cpu"),
+            offload_type="block_level",
+            num_blocks_per_group=2,
+            use_stream=True,
+            record_stream=True,
+            exclude_modules=["vae"],
+        )
+        mode = f"L4-group-offload-stream ({vram_gb:.0f}GB)"
     cond_params = set(inspect.signature(LTXVideoCondition.__init__).parameters)
     print(f"Models loaded in {time.time()-t0:.1f}s | mode={mode} | cond_params={sorted(cond_params)}", flush=True)
     return pipe, pipe_up, mode, cond_params
@@ -95,40 +105,41 @@ def gen_one(pipe, pipe_up, cond_params: set[str], img_path: str, prompt: str, ou
     im_base = im.resize((BASE_W, BASE_H), Image.Resampling.LANCZOS)
     im_full = im.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
 
-    latents = pipe(
-        conditions=[make_condition(im_base, cond_params)],
-        prompt=prompt,
-        negative_prompt=NEG_PROMPT,
-        width=BASE_W,
-        height=BASE_H,
-        num_frames=NUM_FRAMES,
-        num_inference_steps=7,
-        decode_timestep=0.05,
-        decode_noise_scale=0.025,
-        guidance_scale=1.0,
-        generator=torch.Generator(device="cpu").manual_seed(seed),
-        output_type="latent",
-    ).frames
+    with torch.inference_mode():
+        latents = pipe(
+            conditions=[make_condition(im_base, cond_params)],
+            prompt=prompt,
+            negative_prompt=NEG_PROMPT,
+            width=BASE_W,
+            height=BASE_H,
+            num_frames=NUM_FRAMES,
+            num_inference_steps=7,
+            decode_timestep=0.05,
+            decode_noise_scale=0.025,
+            guidance_scale=1.0,
+            generator=torch.Generator(device="cpu").manual_seed(seed),
+            output_type="latent",
+        ).frames
 
-    up_latents = pipe_up(latents=latents, output_type="latent").frames
+        up_latents = pipe_up(latents=latents, output_type="latent").frames
 
-    frames = pipe(
-        conditions=[make_condition(im_full, cond_params)],
-        prompt=prompt,
-        negative_prompt=NEG_PROMPT,
-        width=TARGET_W,
-        height=TARGET_H,
-        num_frames=NUM_FRAMES,
-        denoise_strength=0.32,
-        num_inference_steps=8,
-        latents=up_latents,
-        decode_timestep=0.05,
-        decode_noise_scale=0.025,
-        image_cond_noise_scale=0.02,
-        guidance_scale=1.0,
-        generator=torch.Generator(device="cpu").manual_seed(seed),
-        output_type="pil",
-    ).frames[0]
+        frames = pipe(
+            conditions=[make_condition(im_full, cond_params)],
+            prompt=prompt,
+            negative_prompt=NEG_PROMPT,
+            width=TARGET_W,
+            height=TARGET_H,
+            num_frames=NUM_FRAMES,
+            denoise_strength=0.32,
+            num_inference_steps=8,
+            latents=up_latents,
+            decode_timestep=0.05,
+            decode_noise_scale=0.025,
+            image_cond_noise_scale=0.02,
+            guidance_scale=1.0,
+            generator=torch.Generator(device="cpu").manual_seed(seed),
+            output_type="pil",
+        ).frames[0]
 
     raw_mp4 = "/tmp/raw_ltx.mp4"
     export_to_video(frames, raw_mp4, fps=FPS)
